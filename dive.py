@@ -18,6 +18,8 @@ QUIET_AFTER = 3.0
 LONG_QUIET_AFTER = 20.0
 BRAILLE = ((0x01, 0x08), (0x02, 0x10), (0x04, 0x20), (0x40, 0x80))
 
+QUARTERS = " \u2598\u259d\u2580\u2596\u258c\u259e\u259b\u2597\u259a\u2590\u259c\u2584\u2599\u259f\u2588"
+
 
 def mix(a, b, t):
     t = max(0.0, min(1.0, t))
@@ -117,6 +119,8 @@ class Canvas:
         self.fg = [(0, 0, 0)] * n
         self.bg = [(0, 0, 0)] * rows
         self.text = {}
+        self.solid = {}   # solid dots for Alcom: (x, y) -> (rank, colour)
+        self.blocks = {}  # finished cells made from them
 
     def dot(self, x, y, color, rank=0):
         x, y = int(x), int(y)
@@ -137,18 +141,65 @@ class Canvas:
                 if 0 <= col + k < self.cols:
                     self.text[row * self.cols + col + k] = (ch, color)
 
+    def fill(self, x, y, color, rank):
+        x, y = int(x), int(y)
+        if 0 <= x < self.w and 0 <= y < self.h:
+            old = self.solid.get((x, y))
+            if old is None or rank >= old[0]:
+                self.solid[(x, y)] = (rank, color)
+
+    def blob(self, a, b, ra, rb, tones, rank):
+        """A rounded, tapered limb from a to b, lit from above."""
+        (ax, ay), (bx, by) = a, b
+        dx, dy, big = bx - ax, by - ay, max(ra, rb)
+        ll = dx * dx + dy * dy or 1e-6
+        for y in range(math.floor(min(ay, by) - big), math.ceil(max(ay, by) + big) + 1):
+            for x in range(math.floor(min(ax, bx) - big), math.ceil(max(ax, bx) + big) + 1):
+                k = max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / ll))
+                ox, oy, rad = x - ax - k * dx, y - ay - k * dy, ra + (rb - ra) * k
+                if ox * ox + oy * oy <= rad * rad:
+                    light = -(oy * 0.9 + ox * 0.3) / max(rad, 0.5)
+                    self.fill(x, y, tones[0] if light > 0.45 else tones[1] if light > -0.35 else tones[2], rank)
+
+    def bake(self):
+        """Turn solid dots into quarter blocks, two colours per character."""
+        cells = {}
+        for (x, y), v in self.solid.items():
+            quarter = cells.setdefault((y >> 2) * self.cols + (x >> 1), [None] * 4)
+            q = ((y & 3) >> 1) * 2 + (x & 1)
+            if quarter[q] is None or v[0] > quarter[q][0]:
+                quarter[q] = v
+        for i, qs in cells.items():
+            full = [q for q in qs if q]
+            fg = max(full)[1]
+            if len(full) < 4:
+                bg = self.bg[i // self.cols]
+                on = [q is not None for q in qs]
+            else:
+                rest = [q[1] for q in qs if q[1] != fg]
+                bg = max(rest, key=rest.count) if rest else fg
+                on = [sum(abs(q[1][k] - fg[k]) for k in range(3)) <= sum(abs(q[1][k] - bg[k]) for k in range(3)) for q in qs]
+            self.blocks[i] = (QUARTERS[sum(1 << k for k in range(4) if on[k])], fg, bg)
+
     def cell(self, i):
         if i in self.text:
             return self.text[i]
+        if i in self.blocks:
+            return self.blocks[i][:2]
         return (chr(0x2800 + self.bits[i]) if self.bits[i] else " "), self.fg[i]
 
     def ansi(self):
         out = ["\x1b[H"]
         for r in range(self.rows):
             out.append("\x1b[%d;1H\x1b[48;2;%d;%d;%dm" % ((r + 1,) + self.bg[r]))
-            last = None
+            last, under = None, self.bg[r]
             for c in range(self.cols):
-                ch, fg = self.cell(r * self.cols + c)
+                i = r * self.cols + c
+                ch, fg = self.cell(i)
+                bg = self.blocks[i][2] if i in self.blocks and i not in self.text else self.bg[r]
+                if bg != under:
+                    out.append("\x1b[48;2;%d;%d;%dm" % bg)
+                    under = bg
                 if ch != " " and fg != last:
                     out.append("\x1b[38;2;%d;%d;%dm" % fg)
                     last = fg
@@ -207,7 +258,12 @@ class FakeInstall:
 
 
 # ------------------------------------------------------------------ the scene
-SUIT, LAMP, TRIM = (225, 240, 245), (255, 214, 120), (70, 225, 215)
+LAMP, TRIM = (255, 214, 120), (70, 225, 215)
+# Alcom: near-black shell plates (lifted a little so they show against dark water)
+PLATE = ((118, 146, 172), (58, 78, 104), (32, 45, 66))
+FAR = ((62, 82, 106), (36, 50, 72), (24, 34, 52))
+GLASS = ((24, 96, 116), (12, 58, 76), (8, 38, 54))
+CYAN, BREACH = (42, 238, 251), (255, 74, 58)
 WHALE = [(-62, 2), (-60, -10), (-50, -16), (-30, -17), (-8, -15), (14, -10), (34, -4), (50, -1),
          (60, -9), (70, -11), (63, -1), (70, 8), (59, 5), (49, 3), (30, 8), (8, 13), (-14, 14),
          (-30, 10), (-50, 8), (-58, 7), (-62, 2)]
@@ -223,6 +279,7 @@ class Scene:
         self.speed, self.angle = 0.0, 2.3
         self.cling = 0.0            # 0 = on the path, 1 = holding the wall
         self.wall = None
+        self.face = 1.0             # 1 = belly down swimming, -1 = turned round, 0 = facing you
         self.bubbles, self.fish, self.rocks = [], [], []
         self.whale = None
         self.ended = None
@@ -275,10 +332,13 @@ class Scene:
             goal = 1.5 * math.pi
         self.angle += (goal - self.angle) * min(1, dt * 2.5)
 
+        side = 1 if s == "swim" or (s == "done" and since < 4.2) else 0 if s == "done" else -1
+        self.face += (side - self.face) * min(1, dt * 3)
+
         if s == "hold" and self.wall is None:
             x, y = self.cave.path_x(self.y), self.y
             reach = next((d for d in range(4, 90) if self.cave.rock_at(x - d, y)), 30)
-            self.wall = -(reach - 7)
+            self.wall = -(reach - 9)
         self.cling += ((1 if s == "hold" else 0) - self.cling) * min(1, dt * 1.6)
         if s != "hold" and self.cling < 0.03:
             self.wall = None
@@ -326,7 +386,7 @@ class Scene:
         bob = math.sin(self.t * 1.7) * (1.6 if self.speed < 8 else 0.4)
         off, y = (self.wall or 0) * self.cling, self.y + bob
         gap = 0                      # stop at the first rock between the path and the wall
-        while gap < -off and not self.cave.rock_at(x - gap - 5, y):
+        while gap < -off and not self.cave.rock_at(x - gap - 8, y):
             gap += 1
         return x + max(off, -gap), y
 
@@ -422,53 +482,119 @@ class Scene:
         return c
 
     def diver(self, c, x, y, s):
-        """A small skeleton, tilted to match where he is going."""
-        ca, sa = math.cos(self.angle), math.sin(self.angle)
+        """Alcom. Local units: fwd runs feet to head, up runs belly to back."""
+        z = max(0.55, min(1.2, c.h / 120))
+        ca, sa = math.cos(self.angle) * z, math.sin(self.angle) * z
+        eye = BREACH if s == "error" else CYAN
+        seam, vein = mix(PLATE[1], eye, 0.75), mix(PLATE[1], eye, 0.38)
+        front = s == "done" and abs(self.face) < 0.3
+        turn = 1.0 if front else self.face if abs(self.face) > 0.25 else math.copysign(0.25, self.face)
+        k, pull = math.sin(self.kick * 1.5), math.sin(self.kick * 0.75)
+        sway = math.sin(self.t * 1.7)
+
+        def at(p):
+            up = p[1] * turn
+            return x + p[0] * ca - up * sa, y + p[0] * sa + up * ca
+
+        def part(points, radii, tones, rank):
+            for i in range(len(points) - 1):
+                c.blob(at(points[i]), at(points[i + 1]), radii[i] * z, radii[i + 1] * z, tones, rank)
+
+        def glow(points, color, rank):
+            for p, q in zip(points, points[1:]):
+                (ax, ay), (bx, by) = at(p), at(q)
+                n = int(max(abs(bx - ax), abs(by - ay))) + 1
+                for i in range(n + 1):
+                    c.fill(ax + (bx - ax) * i / n, ay + (by - ay) * i / n, color, rank)
+
+        def leg(hip, knee, foot, toe, tones, rank):
+            part([hip, knee, foot], [3.6, 2.7, 1.8], tones, rank)
+            part([foot, toe], [1.6, 2.6], tones, rank)                      # webbed foot
+            glow([knee, knee], seam, rank + 0.4)
+            glow([toe, toe], seam, rank + 0.4)
+
+        def arm(shoulder, elbow, hand, tones, rank):
+            part([shoulder, elbow, hand], [2.6, 2.1, 1.9], tones, rank)
+            d = math.hypot(hand[0] - elbow[0], hand[1] - elbow[1]) or 1
+            ux, uy = (hand[0] - elbow[0]) / d, (hand[1] - elbow[1]) / d
+            for w in (-1.6, 0, 1.6):                                        # claws
+                part([hand, (hand[0] + ux * 4 - uy * w, hand[1] + uy * 4 + ux * w)], [0.9, 0.5], tones, rank)
+            glow([elbow, elbow], seam, rank + 0.4)
+
+        if front:                                                           # facing you, arms up
+            for m in (-1, 1):
+                leg((-5, 2.6 * m), (-14, 4 * m), (-23, (3.6 + 0.5 * sway) * m), (-28, 5.5 * m), PLATE, 2)
+                arm((10, 6 * m), (13, 13 * m), (23 + sway, 15 * m), PLATE, 4)
+            part([(9, 0), (2, 0), (-5, 0)], [6.4, 5, 4.4], PLATE, 3)
+            for m in (-1, 1):
+                part([(11, 6.5 * m), (9, 7.5 * m)], [3.6, 3], PLATE, 5)     # shoulder shells
+            for f, w in ((6, 5), (1, 4), (-3, 3.4)):
+                glow([(f, -w), (f - 1.5, 0), (f, w)], vein, 6)
+            for f, w, h in ((28, 0, 9), (27, 2.5, 6), (27, -2.5, 6)):
+                part([(f, w), (f + h, w * 1.7)], [1.2, 0.5], PLATE, 5)
+                glow([(f + h, w * 1.7), (f + h, w * 1.7)], seam, 6)
+            part([(23, 0), (17, 0)], [6.6, 4], PLATE, 6)
+            part([(23, -1.6), (23, 1.6)], [4.3, 4.3], GLASS, 7)
+            for m in (-1, 1):
+                glow([(25.5, 2 * m), (23, 3.4 * m), (20.5, 2 * m)], eye, 8)
+                glow([(23, 2.6 * m), (23, 3.4 * m)], eye, 8)
+            c.bake()
+            return
+
         swim = s in ("swim", "done") and self.speed > 8
-        k = math.sin(self.kick * 2.2)
-
-        def at(fwd, side):
-            return x + fwd * ca - side * sa, y + fwd * sa + side * ca
-
-        def limb(points, color, rank=6):
-            pts = [at(*p) for p in points]
-            for a, b in zip(pts, pts[1:]):
-                c.line(*a, *b, color, rank)
-        for i in range(12):                                  # helmet
-            a = i * math.pi / 6
-            c.dot(*at(9 + 2.6 * math.cos(a), 2.6 * math.sin(a)), SUIT, 6)
-        limb([(6, 0), (-5, 0)], SUIT)
-        limb([(6, 0.8), (-4, 0.8)], SUIT)
-        limb([(4, -2.6), (4, 2.6)], TRIM)                    # shoulder plates
         if swim:
-            pull = math.sin(self.kick * 1.1)
-            limb([(4, 2), (6 + 4 * pull, 6), (9 + 5 * pull, 5)], SUIT)
-            limb([(4, -2), (6 + 4 * pull, -6), (9 + 5 * pull, -5)], SUIT)
-            limb([(-5, 0), (-10, 1.5 + 2 * k), (-15, 1 + 3.5 * k)], SUIT)
-            limb([(-5, 0), (-10, -1.5 - 2 * k), (-15, -1 - 3.5 * k)], SUIT)
-            limb([(-15, 1 + 3.5 * k), (-19, 2 + 5 * k)], TRIM)
-            limb([(-15, -1 - 3.5 * k), (-19, -2 - 5 * k)], TRIM)
-        else:
-            if s == "hold":
-                limb([(4, -2), (7, -6), (6, -9)], SUIT)
-                limb([(3, -2), (1, -6), (2, -9)], SUIT)
-            elif s == "done":
-                limb([(4, 2), (9, 6), (14, 7 + k)], SUIT)
-                limb([(4, -2), (9, -6), (14, -7 - k)], SUIT)
-            else:
-                limb([(4, -2), (0, -5), (-2, -4 + k)], SUIT)
-            limb([(-5, 0), (-10, 2 + k), (-14, 2.5)], SUIT)
-            limb([(-5, 0), (-10, -2 + k), (-14, -2)], SUIT)
-            if s in ("quiet", "error", "hold"):              # lamp, looking around
-                look = 0.25 + 0.75 * math.sin(self.t * 0.9)
-                hx, hy = at(5, 7)
-                limb([(4, 2), (3, 5), (5, 7)], SUIT)
-                for spread in (-0.2, -0.07, 0.07, 0.2):
-                    for d in range(5, 44, 3):
-                        c.dot(hx + d * math.cos(look + spread), hy + d * math.sin(look + spread),
-                              mix(LAMP, (20, 40, 60), d / 48), 2)
-                c.dot(hx, hy, LAMP, 8)
-                c.dot(hx + 1, hy, LAMP, 8)
+            leg((-5, 0), (-14, -1.5 - 2 * k), (-23, -1 - 4.5 * k), (-29, 0.5 - 6.5 * k), FAR, 1)
+            arm((10, -1), (13 + 5 * pull, -8), (17 + 8 * pull, -11 + 2 * pull), FAR, 1)
+            near_leg = ((-5, 0), (-14, 1 + 2 * k), (-23, 0.5 + 4.5 * k), (-29, 2 + 6.5 * k))
+            near_arm = ((9, -1), (8 - 7 * pull, -8), (12 - 13 * pull, -11 - 2 * pull))
+        elif s == "error":                                                  # arms up against the rocks
+            leg((-5, 0), (-13, -4), (-21, 1), (-25, -3), FAR, 1)
+            arm((10, 0), (18, -9), (29, -7), FAR, 1)
+            near_leg = ((-5, 0), (-13, 2), (-22, 5), (-26, 1.5))
+            near_arm = ((9, -1), (19, -6), (31, 0))
+        elif s == "hold":                                                   # back to the wall, one hand on it
+            leg((-5, 0), (-14, -3 + sway * 0.4), (-22, 1), (-26, -2.5), FAR, 1)
+            arm((10, 2), (8, 7), (12, 10), FAR, 1)
+            near_leg = ((-5, 0), (-14, -1), (-23, 2), (-27, -1.5))
+            near_arm = ((9, -1), (2, -7), (6, -13))
+        else:                                                               # floating
+            leg((-5, 0), (-13, -4 - sway), (-21, 0), (-26, -2 + sway), FAR, 1)
+            arm((10, -1), (4, -7), (9 + sway, -14), FAR, 1)
+            near_leg = ((-5, 0), (-14, -1 + sway), (-23, 3), (-28, 1 - sway))
+            near_arm = ((9, 0), (1, -3), (-4, -8 - sway))
+
+        bend = 1.1 * max(0.0, min(1.0, (1 - self.face) / 2))                # upright: look ahead, not up
+        cb, sb = math.cos(bend), math.sin(bend)
+
+        def head(*points):
+            return [(13 + (f - 13) * cb + (u - 1) * sb, 1 - (f - 13) * sb + (u - 1) * cb) for f, u in points]
+
+        for f, h in ((5, 3), (0, 2.6), (-5, 2)):                            # small fins down the spine
+            part([(f, 4), (f - 4, 4.5 + h)], [1.3, 0.5], FAR, 2)
+        part([(10, 0), (3, 0.4), (-5, 0)], [5.8, 4.6, 4], PLATE, 3)         # shell body
+        for f, w in ((5.5, 4.6), (1, 4), (-3.5, 3.4)):
+            glow([(f + 1, w), (f - 1, 0), (f, -w)], vein, 4)
+        for f, base, tip, h in ((25, 5, 20, 12), (21, 5, 14.5, 13), (17, 4.5, 10, 11.5), (13, 4, 6, 9)):
+            part(head((f, base), (tip, h)), [1.6, 0.5], FAR, 2)                 # crest, swept back
+            glow(head((f - 2, base + 1.5), (tip, h)), seam, 2.5)
+        part(head((25, 0), (19, 1.2), (13, 1.2)), [5.4, 5, 3.4], PLATE, 5)      # long fish skull
+        part(head((27, -1.4), (22.5, -1.6)), [3.5, 3], GLASS, 6)                # smoky visor
+        glow(head((28.6, 0.6), (26.4, -0.6), (26, -2.4), (27.6, -4)), eye, 7)   # crescent eye
+        glow(head((27.4, 0), (27, -1.6), (27, -3)), eye, 7)
+        glow(head((17, -1.6), (15.4, 0.6)), seam, 6)                            # gills
+        leg(*near_leg, PLATE, 4)
+        part([(10.5, 0.5), (8, 0.5)], [4, 3.2], PLATE, 7)                   # shoulder shell
+        glow([(6.8, 2.8), (5.6, 0.4), (6.8, -2)], seam, 7.5)
+        arm(*near_arm, PLATE, 6.5)
+
+        if s in ("quiet", "hold"):                                          # his eyes light the dark
+            hx, hy = at(head((29, -2))[0])
+            look = 0.2 + 0.6 * math.sin(self.t * 0.9)
+            for spread in (-0.24, -0.12, 0, 0.12, 0.24):
+                for d in range(4, 58, 3):
+                    c.dot(hx + d * z * math.cos(look + spread), hy + d * z * math.sin(look + spread),
+                          mix(CYAN, c.bg[c.rows // 2], 0.15 + d / 66), 2)
+        c.bake()
 
     def hud(self, c, s, bottom=True):
         j, q = self.job, self.job.quiet_for(self.t)
@@ -486,7 +612,7 @@ class Scene:
             c.write(2, c.rows - 1, j.log[-1][:room], (170, 200, 205))
             if s == "done" and self.t - self.ended > 4.5:
                 msg = "  DIVE COMPLETE   %d packages   %.0fs  " % (j.count, self.ended)
-                c.write((c.cols - len(msg)) // 2, max(2, c.rows // 4), msg, (255, 235, 170))
+                c.write((c.cols - len(msg)) // 2, 2, msg, (255, 235, 170))
 
 
 # --------------------------------------------------------------- the terminal
