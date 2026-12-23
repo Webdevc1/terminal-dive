@@ -1,15 +1,22 @@
-"""DIVE - cave demo. Alcom swims through an endless cave while a FAKE install runs.
+"""DIVE - Alcom swims through a cave while your downloads run.
 
-Run:   python dive.py            (Windows Terminal, no packages needed)
-       python dive.py --seed 7   (replay one particular cave)
-Keys:  1 swim   2 quiet   3 long quiet   4 error   5 finish   L raw log   Q quit
+    dive npm install          the real command, with the dive on top
+    dive pip install numpy
+    dive git clone <url>
+    dive                      the demo (fake install, nothing is downloaded)
+
+Keys: L raw log, Q hide the dive (the command keeps running), Ctrl+C cancel.
+Any other command is run normally, without the dive, because it might ask you
+a question the scene would cover up.
 """
-import argparse
 import math
 import os
 import random
+import re
 import shutil
+import subprocess
 import sys
+import threading
 import time
 
 FPS = 20
@@ -220,7 +227,16 @@ FAKE_ERROR = [
 
 class FakeInstall:
     """Stands in for a real command. Same outputs: log lines, status, progress."""
-    TOTAL = 180
+    TOTAL, real = 180, False
+
+    def fraction(self):
+        return self.count / self.TOTAL
+
+    def depth(self):
+        return self.count * 60
+
+    def amount(self):
+        return "%d/%d packages" % (self.count, self.TOTAL)
 
     def __init__(self, rng):
         self.rng, self.log, self.count = rng, ["$ npm install   (DEMO: nothing is being installed)"], 0
@@ -257,6 +273,163 @@ class FakeInstall:
         self.log += FAKE_ERROR
 
 
+# ----------------------------------------------------------- the real command
+def tool_of(cmd):
+    """Which supported download is this? None means: run it without the dive."""
+    name = re.sub(r"\.(exe|cmd|bat)$", "", os.path.basename(cmd[0]).lower())
+    rest = cmd[1:]
+    if re.fullmatch(r"python[\d.]*|py", name) and rest[:2] == ["-m", "pip"]:
+        name, rest = "pip", rest[2:]
+    sub = rest[0] if rest else ""
+    if {"-h", "--help"} & set(rest):
+        return None
+    if name == "npm" and sub in ("install", "i", "ci", "add", "update"):
+        return "npm"
+    if re.fullmatch(r"pip[\d.]*", name) and sub in ("install", "download"):
+        return "pip"
+    # ssh clones can ask for a passphrase, so those run normally
+    if name == "git" and sub == "clone" and not any("ssh://" in a or re.match(r"[^/]+@[^/]+:", a) for a in rest):
+        return "git"
+    return None
+
+
+def resolve(cmd):
+    """Full path of the program. On Windows npm is really npm.cmd."""
+    path = shutil.which(cmd[0])
+    if not path:
+        sys.exit("dive: can't find the command '%s'" % cmd[0])
+    if path.lower().endswith((".cmd", ".bat")) and any(ch in a for a in cmd[1:] for ch in "^&|<>%"):
+        cli = os.path.join(os.path.dirname(path), "node_modules", "npm", "bin", "npm-cli.js")
+        node = shutil.which("node")
+        if node and os.path.exists(cli):  # batch files garble these characters, so skip the batch file
+            return [node, cli] + cmd[1:]
+    return [path] + cmd[1:]
+
+
+class RealInstall:
+    """Runs the command and reads its output. Progress is only shown if the tool reports it."""
+    real, auto = True, False
+    GIT = {"Receiving objects": (0.0, 0.75), "Resolving deltas": (0.75, 0.17), "Updating files": (0.92, 0.08)}
+
+    def __init__(self, cmd, tool):
+        self.tool, self.log, self.count = tool, ["$ " + " ".join(cmd)], 0
+        self.status, self.code, self.part, self.phase = "running", None, 0.0, ""
+        self.temporary = self.eof = False
+        self.lock, self.heard, self.seen = threading.Lock(), 0, 0
+        self.last_output, self.gone, self.printed = 0.0, None, 1
+        self.names = set()
+        env = dict(os.environ, PYTHONUNBUFFERED="1", PIP_NO_INPUT="1", GIT_TERMINAL_PROMPT="0")
+        run = resolve(cmd)
+        if tool == "npm":
+            env.setdefault("npm_config_loglevel", "http")  # makes npm say what it is fetching
+        elif tool == "git":
+            i = run.index("clone") + 1
+            if not {"-q", "--quiet", "--progress"} & set(run):
+                run[i:i] = ["--progress"]
+        elif tool == "pip" and "PIP_PROGRESS_BAR" not in env:
+            i = max(run.index(x) for x in ("install", "download") if x in run)
+            try:
+                v = subprocess.run(run[:i] + ["--version"], capture_output=True, text=True, timeout=20).stdout
+                major, minor = re.match(r"pip (\d+)\.(\d+)", v).groups()
+                if (int(major), int(minor)) >= (24, 1):
+                    env["PIP_PROGRESS_BAR"] = "raw"  # older pip would refuse this
+            except (AttributeError, OSError, subprocess.SubprocessError):
+                pass
+        self.proc = subprocess.Popen(run, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, env=env)
+        threading.Thread(target=self.listen, daemon=True).start()
+
+    def listen(self):
+        buf = b""
+        while True:
+            try:
+                data = os.read(self.proc.stdout.fileno(), 65536)
+            except OSError:
+                data = b""
+            buf += data
+            while True:
+                m = re.search(rb"\r\n|\n|\r(?!$)", buf) or (None if data else re.search(rb"\r", buf))
+                if not m:
+                    break
+                self.line(buf[:m.start()].decode("utf-8", "replace"), m.group() == b"\r")
+                buf = buf[m.end():]
+            if not data:
+                break
+        if buf:
+            self.line(buf.decode("utf-8", "replace"), False)
+        self.eof = True
+
+    def line(self, s, temporary):
+        s = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\x00-\x08\x0b-\x1f]", "", s).replace("\t", "    ").rstrip()
+        with self.lock:
+            self.heard += 1
+            m = re.match(r"Progress (\d+) of (\d+)$", s) if self.tool == "pip" else None
+            if m:
+                self.phase = "this file %d%%" % (100 * int(m[1]) / max(1, int(m[2])))
+                return
+            m = re.match(r"(?:remote: )?([A-Z][a-z]+ [a-z]+): +(\d+)%", s) if self.tool == "git" else None
+            if m:
+                self.phase = "%s %s%%" % (m[1].lower(), m[2])
+                if m[1] in self.GIT:
+                    base, size = self.GIT[m[1]]
+                    self.part = max(self.part, base + size * int(m[2]) / 100)
+            elif self.tool == "npm" and s.startswith("npm http fetch"):
+                self.count += 1
+            elif self.tool == "pip" and s.lstrip().startswith("Collecting "):
+                self.names.add(s.split()[1])
+                self.count, self.phase = len(self.names), ""
+            if self.temporary and self.log:
+                self.log[-1] = s
+            elif s or self.log[-1]:
+                self.log.append(s)
+            self.temporary = temporary
+
+    def quiet_for(self, t):
+        return t - self.last_output
+
+    def update(self, t):
+        if self.heard != self.seen:
+            self.seen, self.last_output = self.heard, t
+        if self.status == "running" and self.proc.poll() is not None:
+            self.gone = self.gone or time.perf_counter()
+            # wait for the last lines, but not for a helper left running in the background
+            if self.eof or time.perf_counter() - self.gone > 1:
+                self.code = self.proc.returncode
+                self.status = "error" if self.code else "done"
+
+    def fraction(self):
+        if self.status == "done":
+            return 1.0
+        return self.part if self.tool == "git" else 1 - math.exp(-self.count / 150)
+
+    def depth(self):
+        return 10800 * self.fraction()
+
+    def amount(self):
+        if self.tool == "git":
+            return self.phase or "connecting"
+        what = "%d %s" % (self.count, "downloads" if self.tool == "npm" else "packages")
+        return what + (", " + self.phase if self.phase and self.status == "running" else "")
+
+    def show_new_lines(self):
+        """Print the normal output that hasn't been printed yet."""
+        with self.lock:
+            end = len(self.log) - (1 if self.temporary and self.code is None else 0)
+            lines, self.printed = self.log[self.printed:end], max(self.printed, end)
+        for s in lines:
+            if not s.startswith("npm http "):
+                print(s, flush=True)
+
+    def stop(self):
+        try:
+            self.proc.wait(3)       # Ctrl+C reached the command too, let it tidy up
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.proc.pid)], capture_output=True)
+            else:
+                self.proc.terminate()
+
+
 # ------------------------------------------------------------------ the scene
 LAMP, TRIM = (255, 214, 120), (70, 225, 215)
 # Alcom: near-black shell plates (lifted a little so they show against dark water)
@@ -270,10 +443,12 @@ WHALE = [(-62, 2), (-60, -10), (-50, -16), (-30, -17), (-8, -15), (14, -10), (34
 
 
 class Scene:
-    def __init__(self, seed):
+    def __init__(self, seed, job=None):
         self.rng = random.Random(seed)
         self.cave = Cave(seed)
-        self.job = FakeInstall(random.Random(seed + 1))
+        self.job = job or FakeInstall(random.Random(seed + 1))
+        # finish: swim out, turn to face you, leave. Real installs get a shorter one.
+        self.swim_out, self.turn, self.leave = (2.0, 2.2, 6.0) if self.job.real else (3.6, 4.2, 10.0)
         self.t = self.kick = 0.0
         self.y = 60.0
         self.speed, self.angle = 0.0, 2.3
@@ -293,11 +468,11 @@ class Scene:
 
     def key(self, k):
         j = self.job
-        if k == "q":
+        if k == "q" or (j.real and self.ended is not None):
             self.closed = True
         elif k == "l":
             self.show_log = not self.show_log
-        elif j.status == "running" and k in "12345":
+        elif not j.real and j.status == "running" and k in "12345":
             j.auto = False
             j.paused, j.skip = k in "23", 0.0
             if k == "1":
@@ -322,17 +497,17 @@ class Scene:
                 self.cave.open_cavern(int(self.y + view_h * 0.55 + 8))
         since = self.t - self.ended if self.ended is not None else 0
 
-        target = {"swim": 21, "quiet": 2.5, "hold": 0, "error": 0, "done": 40 if since < 3.6 else 5}[s]
+        target = {"swim": 21, "quiet": 2.5, "hold": 0, "error": 0, "done": 40 if since < self.swim_out else 5}[s]
         self.speed += (target - self.speed) * min(1, dt * 2.2)
         self.y += self.speed * dt * (1 - self.cling) ** 3    # let go of the wall before swimming off
         self.kick += dt * (2 + self.speed * 0.42)
         slope = (self.cave.path_x(self.y + 5) - self.cave.path_x(self.y - 5)) / 10
         goal = math.atan2(1, slope) if s in ("swim", "done") else math.pi / 2 + math.pi
-        if s == "done" and since > 4.2:
+        if s == "done" and since > self.turn:
             goal = 1.5 * math.pi
         self.angle += (goal - self.angle) * min(1, dt * 2.5)
 
-        side = 1 if s == "swim" or (s == "done" and since < 4.2) else 0 if s == "done" else -1
+        side = 1 if s == "swim" or (s == "done" and since < self.turn) else 0 if s == "done" else -1
         self.face += (side - self.face) * min(1, dt * 3)
 
         if s == "hold" and self.wall is None:
@@ -378,7 +553,7 @@ class Scene:
             r[2] += 95 * dt
             r[1] += r[2] * dt
         self.cave.forget(x, y, 420)
-        if self.ended is not None and since > (3.6 if s == "error" else 10):
+        if self.ended is not None and since > (3.6 if s == "error" else self.leave):
             self.closed = True
 
     def position(self):
@@ -394,7 +569,7 @@ class Scene:
     def draw(self, cols, rows):
         c = Canvas(cols, rows)
         s = self.state()
-        depth = self.job.count / self.job.TOTAL
+        depth = self.job.fraction()
         top, low = mix((7, 44, 66), (3, 10, 26), depth), mix((3, 24, 44), (1, 3, 12), depth)
         if s == "error":
             top, low = mix(top, (70, 8, 14), 0.6), mix(low, (34, 3, 8), 0.6)
@@ -601,17 +776,17 @@ class Scene:
         label = {"swim": "diving", "quiet": "no output for %ds" % q, "hold": "no output for %ds, something is down here" % q,
                  "error": "CAVE-IN  the command failed", "done": "reached the great cavern"}[s]
         color = {"swim": TRIM, "quiet": LAMP, "hold": (255, 150, 110), "error": (255, 110, 100), "done": (140, 255, 200)}[s]
-        c.write(2, 0, " %5dm " % (j.count * 60), (235, 250, 250))
+        c.write(2, 0, " %5dm " % j.depth(), (235, 250, 250))
         c.write(11, 0, label + " ", color)
-        right = " %d/%d packages  DEMO " % (j.count, j.TOTAL)
+        right = " %s%s " % (j.amount(), "" if j.real else "  DEMO")
         c.write(c.cols - len(right) - 1, 0, right, (150, 190, 200))
-        keys = " 1 swim 2 quiet 3 long quiet 4 error 5 finish  L log  Q quit "
+        keys = " L log  Q hide " if j.real else " 1 swim 2 quiet 3 long quiet 4 error 5 finish  L log  Q quit "
         c.write(max(0, c.cols - len(keys) - 1), c.rows - 1, keys, (110, 150, 165))
         if bottom:
             room = max(10, c.cols - len(keys) - 5)
             c.write(2, c.rows - 1, j.log[-1][:room], (170, 200, 205))
-            if s == "done" and self.t - self.ended > 4.5:
-                msg = "  DIVE COMPLETE   %d packages   %.0fs  " % (j.count, self.ended)
+            if s == "done" and self.t - self.ended > self.turn + 0.3:
+                msg = "  DIVE COMPLETE   %.0fs  " % self.ended
                 c.write((c.cols - len(msg)) // 2, 2, msg, (255, 235, 170))
 
 
@@ -656,22 +831,17 @@ class Keys:
         return ""
 
 
-def main():
-    ap = argparse.ArgumentParser(description="Cave dive demo (fake install)")
-    ap.add_argument("--seed", type=int, default=None, help="replay a particular cave")
-    seed = ap.parse_args().seed
-    seed = random.randrange(10000) if seed is None else seed
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        sys.exit("Open this in a terminal window: python dive.py")
-    sys.stdout.reconfigure(encoding="utf-8")
-    scene = Scene(seed)
+def play(scene):
+    """Show the scene until it closes."""
     try:
         with Keys() as keys:
             sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[2J")
-            size, last = None, time.perf_counter()
+            size, last, rang = None, time.perf_counter(), False
             while not scene.closed:
                 start = time.perf_counter()
                 k = keys.read()
+                if k == "\x03":
+                    raise KeyboardInterrupt
                 if k:
                     scene.key(k)
                 now = tuple(shutil.get_terminal_size())
@@ -679,19 +849,95 @@ def main():
                     size = now
                     sys.stdout.write("\x1b[0m\x1b[2J")
                 cols, rows = max(20, size[0]), max(8, size[1])
-                scene.step(min(0.1, start - last), rows * 4)
+                scene.step(min(0.5 if scene.job.real else 0.1, start - last), rows * 4)
                 last = start
                 sys.stdout.write(scene.draw(cols, rows).ansi())
+                if scene.ended is not None and not rang:
+                    rang = True
+                    sys.stdout.write("\a")
+                    if scene.job.real and scene.ended < 2:
+                        break  # it was over in a blink, don't make you wait for a show
                 sys.stdout.flush()
                 time.sleep(max(0, 1 / FPS - (time.perf_counter() - start)))
-    except KeyboardInterrupt:
-        pass
     finally:
         sys.stdout.write("\x1b[0m\x1b[?25h\x1b[?1049l")
         sys.stdout.flush()
+
+
+def run(cmd):
+    tool = tool_of(cmd)
+    if tool is None or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        try:
+            return subprocess.call(resolve(cmd))
+        except KeyboardInterrupt:
+            return 130
+    job = RealInstall(cmd, tool)
+    started = time.perf_counter()
+    try:
+        try:
+            play(Scene(random.randrange(10000), job))
+        except Exception as e:  # the animation may break, the install may not
+            print("dive: the animation stopped (%s: %s), your command is still running" % (type(e).__name__, e))
+        while job.status == "running":  # hidden with Q, or the animation broke
+            job.update(0)
+            job.show_new_lines()
+            time.sleep(0.1)
+    except KeyboardInterrupt:
+        job.stop()
+        job.show_new_lines()
+        print("dive: cancelled")
+        return 130
+    job.show_new_lines()
+    if job.code:
+        print("dive: '%s' failed with exit code %d after %.0fs" % (" ".join(cmd), job.code, time.perf_counter() - started))
+        if any("terminal prompts disabled" in s for s in job.log):
+            print("dive: git wanted a login. Run the same command without 'dive' to sign in.")
+    return job.code
+
+
+def setup():
+    """Windows: put this folder on your own PATH so 'dive' works in any terminal."""
+    if os.name != "nt":
+        sys.exit("--setup is only for Windows")
+    import ctypes
+    import winreg
+    here = os.path.dirname(os.path.abspath(__file__))
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_READ | winreg.KEY_WRITE) as key:
+        try:
+            old, kind = winreg.QueryValueEx(key, "Path")
+        except FileNotFoundError:
+            old, kind = "", winreg.REG_EXPAND_SZ
+        if here.lower() in [p.strip().rstrip("\\").lower() for p in old.split(";")]:
+            print("Already set up.")
+        else:
+            winreg.SetValueEx(key, "Path", 0, kind, old.rstrip(";") + ";" + here if old else here)
+            # tell Windows, so new terminals notice
+            ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x1A, 0, ctypes.c_wchar_p("Environment"), 2, 3000, None)
+            print("Added %s to your PATH." % here)
+    print("Open a NEW terminal and type:  dive")
+
+
+def main():
+    args = sys.argv[1:]
+    if args == ["--setup"]:
+        return setup()
+    if args and args[0] in ("-h", "--help"):
+        return print(__doc__)
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")
+    if args and args[0] != "--seed":
+        sys.exit(run(args))
+    seed = int(args[1]) if len(args) == 2 and args[1].isdigit() else random.randrange(10000)
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        sys.exit("Open this in a terminal window: python dive.py")
+    scene = Scene(seed)
+    try:
+        play(scene)
+    except KeyboardInterrupt:
+        pass
     if scene.job.status == "error":
         print("\n".join(FAKE_ERROR))
-    print("Demo over. Cave seed %d (python dive.py --seed %d to see it again)" % (seed, seed))
+    print("Demo over. Cave seed %d (dive --seed %d to see it again)" % (seed, seed))
 
 
 if __name__ == "__main__":
